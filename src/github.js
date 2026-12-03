@@ -9,9 +9,24 @@ function verifySignature(secret, rawBody, header) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+// Remembers the last few keys so a redelivered webhook isn't posted twice.
+function recentSet(limit = 500) {
+  const keys = new Set();
+  return {
+    has: (k) => keys.has(k),
+    add(k) {
+      keys.add(k);
+      if (keys.size > limit) keys.delete(keys.values().next().value);
+    },
+  };
+}
+
 // deps: { secret, store, send(channelId, text), format(payload) }
-function githubHandler({ secret, store, send, format, cooldownMs = 5000 }) {
-  const last = new Map();
+// Every distinct push is posted. GitHub does not retry a refused delivery, so
+// the old 5-second per-repo cooldown silently lost a second quick push.
+// Only true duplicates (same delivery id, or the same head commit) are skipped.
+function githubHandler({ secret, store, send, format }) {
+  const seen = recentSet();
   return async (req, res) => {
     if (!secret) return res.status(503).send('GITHUB_WEBHOOK_SECRET is not set');
     if (!verifySignature(secret, req.body, req.get('x-hub-signature-256'))) return res.sendStatus(401);
@@ -32,18 +47,28 @@ function githubHandler({ secret, store, send, format, cooldownMs = 5000 }) {
     const channels = store.channelsFor(repo);
     if (!channels.length) return res.status(404).send('No channel watches this repo');
 
-    const now = Date.now();
-    if (now - (last.get(repo) || 0) < cooldownMs) return res.sendStatus(429);
-    last.set(repo, now);
+    const keys = [req.get('x-github-delivery'), payload.after && `${repo}@${payload.ref}@${payload.after}`].filter(Boolean);
+    if (keys.some((k) => seen.has(k))) return res.sendStatus(200);
 
+    let text;
     try {
-      const text = await format(payload);
-      await Promise.all(channels.map((c) => send(c, text)));
-      res.sendStatus(200);
+      text = await format(payload);
     } catch (err) {
-      console.error('Failed to post push:', err.message);
-      res.sendStatus(500);
+      console.error('Failed to format push:', err.message);
+      return res.sendStatus(500);
     }
+
+    // One channel the bot can no longer reach must not block the others, and
+    // a partial success is still a success (a redelivery would double-post).
+    const results = await Promise.allSettled(channels.map((c) => send(c, text)));
+    results.forEach((r, i) => {
+      if (r.status === 'rejected') console.error(`Failed to post push to channel ${channels[i]}:`, r.reason?.message);
+    });
+    if (results.some((r) => r.status === 'fulfilled')) {
+      keys.forEach((k) => seen.add(k));
+      return res.sendStatus(200);
+    }
+    return res.sendStatus(500);
   };
 }
 
