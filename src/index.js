@@ -8,6 +8,19 @@ const { githubHandler } = require('./github');
 const { toSentenceCase, commitHash, formatPush } = require('./format');
 const commands = require('./commands');
 
+const DISCORD_LIMIT = 2000;
+
+// Legacy-mode post. Long messages are cut so the whole post stays under
+// Discord's 2,000-character limit (Nitro users can type up to 4,000).
+function legacyCommit(name, formatted) {
+  const head = `✅ ${String(name).slice(0, 80)} committed:\n\`\`\`\n`;
+  const tail = '\n```';
+  let body = formatted.replace(/```/g, "'''");
+  const room = DISCORD_LIMIT - head.length - tail.length;
+  if (body.length > room) body = body.slice(0, room - 1) + '…';
+  return head + body + tail;
+}
+
 function buildApp({ config, store, send }) {
   const app = express();
   app.use(express.static(path.join(__dirname, 'public')));
@@ -59,7 +72,9 @@ function main() {
   });
 
   client.on(Events.InteractionCreate, (interaction) => {
-    if (interaction.isChatInputCommand()) commands.handle(interaction, { store });
+    if (interaction.isChatInputCommand()) {
+      commands.handle(interaction, { store }).catch((err) => console.error('Command handler failed:', err));
+    }
   });
 
   // Legacy mode (opt-in per channel): rewrite messages as commits.
@@ -79,12 +94,10 @@ function main() {
       if (last && last.hash === hash && now - last.timestamp < 30000) return;
       lastByChannel.set(message.channel.id, { hash, timestamp: now });
 
-      if (perms.has(PermissionsBitField.Flags.ManageMessages)) await message.delete().catch(() => {});
       const name = message.member?.displayName || message.author.username;
-      await message.channel.send({
-        content: `✅ ${name} committed:\n\`\`\`\n${formatted.replace(/```/g, "'''")}\n\`\`\``,
-        allowedMentions: { parse: [] },
-      });
+      // Post first, then delete: if the post fails, the original stays.
+      await message.channel.send({ content: legacyCommit(name, formatted), allowedMentions: { parse: [] } });
+      if (perms.has(PermissionsBitField.Flags.ManageMessages)) await message.delete().catch(() => {});
     } catch (err) {
       console.error('Error handling message:', err);
     }
@@ -95,4 +108,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { buildApp };
+module.exports = { buildApp, legacyCommit };

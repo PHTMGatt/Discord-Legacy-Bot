@@ -9,7 +9,8 @@ const { toSentenceCase, commitHash, sanitize, formatPush, cleanWithGpt } = requi
 const { Store } = require('../src/store');
 const { verifySignature, githubHandler } = require('../src/github');
 const { load } = require('../src/config');
-const { definitions } = require('../src/commands');
+const { definitions, handle } = require('../src/commands');
+const { legacyCommit } = require('../src/index');
 
 const sign = (secret, body) => 'sha256=' + crypto.createHmac('sha256', secret).update(body).digest('hex');
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-bot-'));
@@ -76,13 +77,13 @@ function run(handler, { body, headers }) {
   });
 }
 
-test('github handler: fails closed, verifies, routes, rate limits', async () => {
+test('github handler: fails closed, verifies, routes, skips redeliveries', async () => {
   const store = new Store(tmp());
   store.watch('a/b', '42');
   const sent = [];
   const make = (secret) => githubHandler({ secret, store, send: async (c, t) => sent.push([c, t]), format: async () => 'msg' });
   const payload = Buffer.from(JSON.stringify({ repository: { full_name: 'A/B' }, commits: [{ message: 'x' }] }));
-  const headers = (s) => ({ 'x-hub-signature-256': sign(s, payload), 'x-github-event': 'push' });
+  const headers = (s) => ({ 'x-hub-signature-256': sign(s, payload), 'x-github-event': 'push', 'x-github-delivery': 'd1' });
 
   assert.equal(await run(make(''), { body: payload, headers: headers('') }), 503);
   const h = make('sek');
@@ -90,7 +91,9 @@ test('github handler: fails closed, verifies, routes, rate limits', async () => 
   assert.equal(await run(h, { body: payload, headers: { ...headers('sek'), 'x-github-event': 'ping' } }), 200);
   assert.equal(await run(h, { body: payload, headers: headers('sek') }), 200);
   assert.deepEqual(sent, [['42', 'msg']]);
-  assert.equal(await run(h, { body: payload, headers: headers('sek') }), 429);
+  // GitHub redelivering the same push: acknowledged, not posted again.
+  assert.equal(await run(h, { body: payload, headers: headers('sek') }), 200);
+  assert.equal(sent.length, 1);
 
   const other = Buffer.from(JSON.stringify({ repository: { full_name: 'no/watch' }, commits: [{ message: 'x' }] }));
   assert.equal(await run(make('sek'), { body: other, headers: { 'x-hub-signature-256': sign('sek', other), 'x-github-event': 'push' } }), 404);
@@ -105,4 +108,69 @@ test('config validates PORT and reads env only', () => {
 test('slash command definitions are valid and unique', () => {
   const names = definitions.map((d) => d.name);
   assert.deepEqual(names, ['commit', 'watch', 'unwatch', 'watching', 'legacymode']);
+});
+
+const pushReq = (secret, body, delivery) => ({
+  body,
+  headers: { 'x-hub-signature-256': sign(secret, body), 'x-github-event': 'push', 'x-github-delivery': delivery },
+});
+
+test('github handler: a second push seconds later is still posted', async () => {
+  const store = new Store(tmp());
+  store.watch('a/b', '42');
+  const sent = [];
+  const h = githubHandler({ secret: 's', store, send: async (c, t) => sent.push(t), format: async (p) => p.after });
+  const push = (after) => Buffer.from(JSON.stringify({ repository: { full_name: 'a/b' }, ref: 'refs/heads/main', after, commits: [{ message: 'x' }] }));
+  assert.equal(await run(h, pushReq('s', push('aaa'), 'd1')), 200);
+  assert.equal(await run(h, pushReq('s', push('bbb'), 'd2')), 200);
+  assert.deepEqual(sent, ['aaa', 'bbb']);
+  // Same head commit under a new delivery id (manual redeliver): skipped.
+  assert.equal(await run(h, pushReq('s', push('bbb'), 'd3')), 200);
+  assert.equal(sent.length, 2);
+});
+
+test('github handler: one unreachable channel does not block the others', async () => {
+  const store = new Store(tmp());
+  store.watch('a/b', 'dead');
+  store.watch('a/b', 'live');
+  const sent = [];
+  const send = async (c, t) => {
+    if (c === 'dead') throw new Error('Missing Access');
+    sent.push(c);
+  };
+  const body = Buffer.from(JSON.stringify({ repository: { full_name: 'a/b' }, commits: [{ message: 'x' }] }));
+  const errors = console.error;
+  console.error = () => {};
+  try {
+    assert.equal(await run(githubHandler({ secret: 's', store, send, format: async () => 'm' }), pushReq('s', body, 'x1')), 200);
+    assert.deepEqual(sent, ['live']);
+    const allDead = githubHandler({ secret: 's', store, send: async () => { throw new Error('down'); }, format: async () => 'm' });
+    assert.equal(await run(allDead, pushReq('s', body, 'x2')), 500);
+  } finally {
+    console.error = errors;
+  }
+});
+
+test('a failed Discord reply does not escape the command handler', async () => {
+  const interaction = {
+    commandName: 'commit',
+    options: { getString: () => 'fix bug' },
+    replied: false,
+    deferred: false,
+    reply: async () => { throw new Error('Unknown interaction'); },
+  };
+  const errors = console.error;
+  console.error = () => {};
+  try {
+    await assert.doesNotReject(handle(interaction, { store: new Store(tmp()) }));
+  } finally {
+    console.error = errors;
+  }
+});
+
+test('legacy posts stay under the Discord 2,000-character limit', () => {
+  const out = legacyCommit('bryen', 'A'.repeat(4000));
+  assert.ok(out.length <= 2000, `length ${out.length}`);
+  assert.ok(out.endsWith('\n```'));
+  assert.equal(legacyCommit('b', 'Short.'), '✅ b committed:\n```\nShort.\n```');
 });
